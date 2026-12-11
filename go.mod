@@ -2,7 +2,7 @@ module github.com/grafana/otel-profiling-go
 
 go 1.25.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	go.opentelemetry.io/otel v1.45.0
