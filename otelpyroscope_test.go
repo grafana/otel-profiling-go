@@ -1,8 +1,10 @@
 package otelpyroscope
 
 import (
+	"bytes"
 	"context"
 	"runtime/pprof"
+	"strings"
 	"testing"
 
 	"go.opentelemetry.io/otel"
@@ -183,5 +185,105 @@ func Test_WithSpanIDLabelScope_typoRegression(t *testing.T) {
 	}
 	if got := childLabels[spanNameLabelName]; got != "Root" {
 		t.Fatalf("child span_name = %q, want %q", got, "Root")
+	}
+}
+
+//go:noinline
+func workerIdleAfterJob(ready, done chan struct{}) {
+	close(ready)
+	<-done
+}
+
+func Test_workerGoroutine_doesNotLeakParentLabels(t *testing.T) {
+	tracer := NewTracerProvider(trace.NewTracerProvider()).Tracer("")
+	jobs := make(chan context.Context)
+	ready, done := make(chan struct{}), make(chan struct{})
+
+	go func() {
+		ctx := <-jobs
+		_, span := tracer.Start(ctx, "child-on-worker")
+		span.End()
+		workerIdleAfterJob(ready, done)
+	}()
+
+	ctx, root := tracer.Start(context.Background(), "request")
+	jobs <- ctx
+	<-ready
+
+	var buf bytes.Buffer
+	_ = pprof.Lookup("goroutine").WriteTo(&buf, 1)
+	close(done)
+	root.End()
+
+	for _, rec := range strings.Split(buf.String(), "\n\n") {
+		if strings.Contains(rec, "workerIdleAfterJob") && strings.Contains(rec, "# labels:") {
+			t.Fatalf("worker goroutine still carries labels after child span End():\n%s", rec)
+		}
+	}
+}
+
+//go:noinline
+func workerInsideChild(ready, done chan struct{}) {
+	close(ready)
+	<-done
+}
+
+func Test_workerGoroutine_nestedSpansRestoreChildThenClear(t *testing.T) {
+	tracer := NewTracerProvider(
+		trace.NewTracerProvider(),
+		WithSpanIDLabelScope(ScopeAllSpans),
+	).Tracer("")
+
+	jobs := make(chan context.Context)
+	midReady, midDone := make(chan struct{}), make(chan struct{})
+	endReady, endDone := make(chan struct{}), make(chan struct{})
+
+	var childID string
+	go func() {
+		parentCtx := <-jobs
+		childCtx, child := tracer.Start(parentCtx, "child-on-worker")
+		childID = child.SpanContext().SpanID().String()
+		_, grandchild := tracer.Start(childCtx, "grandchild-on-worker")
+		grandchild.End()
+
+		// While still inside child-on-worker, the worker must carry child's span_id.
+		workerInsideChild(midReady, midDone)
+
+		child.End()
+		// After child-on-worker ends, the worker must have no labels.
+		workerIdleAfterJob(endReady, endDone)
+	}()
+
+	rootCtx, root := tracer.Start(context.Background(), "request")
+	jobs <- rootCtx
+
+	<-midReady
+	var midBuf bytes.Buffer
+	_ = pprof.Lookup("goroutine").WriteTo(&midBuf, 1)
+	close(midDone)
+
+	<-endReady
+	var endBuf bytes.Buffer
+	_ = pprof.Lookup("goroutine").WriteTo(&endBuf, 1)
+	close(endDone)
+	root.End()
+
+	foundMid := false
+	for _, rec := range strings.Split(midBuf.String(), "\n\n") {
+		if strings.Contains(rec, "workerInsideChild") {
+			foundMid = true
+			if !strings.Contains(rec, childID) {
+				t.Fatalf("expected worker to carry child span_id %q after grandchild End(), got:\n%s", childID, rec)
+			}
+		}
+	}
+	if !foundMid {
+		t.Fatal("did not capture workerInsideChild goroutine stack")
+	}
+
+	for _, rec := range strings.Split(endBuf.String(), "\n\n") {
+		if strings.Contains(rec, "workerIdleAfterJob") && strings.Contains(rec, "# labels:") {
+			t.Fatalf("worker goroutine still carries labels after child span End():\n%s", rec)
+		}
 	}
 }
