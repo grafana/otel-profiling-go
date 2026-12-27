@@ -2,6 +2,7 @@ package otelpyroscope
 
 import (
 	"context"
+	"runtime"
 	"runtime/pprof"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -67,11 +68,21 @@ func (w *profileTracer) Start(ctx context.Context, spanName string, opts ...trac
 		return ctx, span
 	}
 
+	ownerGID := currentGoroutineID()
+	restoreCtx := ctx
+	if parentGID, hasParent := spanOwnerFromContext(ctx); hasParent && parentGID != ownerGID {
+		// The incoming context came from another goroutine (e.g. a caller handing
+		// work to a worker goroutine). Restoring ctx on End would leak the parent
+		// span's labels onto this goroutine.
+		restoreCtx = context.Background()
+	}
+
 	spanID := spanCtx.SpanID().String()
 	s := spanWrapper{
-		Span: span,
-		ctx:  ctx,
-		p:    w.p,
+		Span:     span,
+		ctx:      restoreCtx,
+		p:        w.p,
+		ownerGID: ownerGID,
 	}
 
 	rs, ok := rootSpanFromContext(ctx)
@@ -82,6 +93,7 @@ func (w *profileTracer) Start(ctx context.Context, spanName string, opts ...trac
 		rs.name = spanName
 		ctx = withRootSpan(ctx, rs)
 	}
+	ctx = withSpanOwner(ctx, ownerGID)
 
 	// We mark spans with "pyroscope.profile.id" attribute,
 	// only if they _can_ have profiles. Presence of the attribute
@@ -116,13 +128,46 @@ func (w *profileTracer) Start(ctx context.Context, spanName string, opts ...trac
 
 type spanWrapper struct {
 	trace.Span
-	ctx context.Context
-	p   *tracerProvider
+	ctx      context.Context
+	p        *tracerProvider
+	ownerGID uint64
 }
 
 func (s spanWrapper) End(options ...trace.SpanEndOption) {
 	s.Span.End(options...)
-	pprof.SetGoroutineLabels(s.ctx)
+	if currentGoroutineID() == s.ownerGID {
+		pprof.SetGoroutineLabels(s.ctx)
+	}
+}
+
+type spanOwnerCtxKey struct{}
+
+func withSpanOwner(ctx context.Context, gid uint64) context.Context {
+	return context.WithValue(ctx, spanOwnerCtxKey{}, gid)
+}
+
+func spanOwnerFromContext(ctx context.Context) (uint64, bool) {
+	gid, ok := ctx.Value(spanOwnerCtxKey{}).(uint64)
+	return gid, ok
+}
+
+// currentGoroutineID parses the running goroutine's ID from the header of
+// runtime.Stack ("goroutine <id> [...]") without heap allocations or unsafe.
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	const prefix = "goroutine "
+	if n <= len(prefix) || string(buf[:len(prefix)]) != prefix {
+		return 0
+	}
+	var id uint64
+	for _, b := range buf[len(prefix):n] {
+		if b < '0' || b > '9' {
+			break
+		}
+		id = id*10 + uint64(b-'0')
+	}
+	return id
 }
 
 type rootSpanCtxKey struct{}
